@@ -117,6 +117,14 @@ func (p Provider) available() []catalog.Model {
 		}
 		return known
 	}
+	if p.defaultPlanCatalog() != "" {
+		if ms := p.planModels(nil); len(ms) > 0 {
+			// The documented list, which the catalogs describe: they also
+			// list paid-only models and ones the plan's docs no longer
+			// name, which aren't the plan's (#7571).
+			return catalog.Decorate(ms, known)
+		}
+	}
 	if len(known) == 0 {
 		// a plan's models, before its list was fetched
 		if ms := p.planModels(nil); len(ms) > 0 {
@@ -171,6 +179,24 @@ func (p Provider) firstCatalog() string {
 		return cs[0]
 	}
 	return ""
+}
+
+// defaultPlanCatalog is the selected preset region's own plan catalog, only
+// while the user hasn't replaced its catalog list with one of their own
+func (p Provider) defaultPlanCatalog() string {
+	pr := Preset(p.Preset)
+	if pr == nil {
+		return ""
+	}
+	chosen := pr.Catalog
+	if r := p.regionOf(pr); r != nil {
+		chosen = cmp.Or(r.Catalog, chosen)
+	}
+	cs := (Provider{Catalog: chosen}).Catalogs()
+	if len(cs) == 0 || !strings.Contains(cs[0], "-plan") || !slices.Equal(cs, p.Catalogs()) {
+		return ""
+	}
+	return cs[0]
 }
 
 // Fetched reports when the vendor's own list was last fetched.
@@ -723,7 +749,7 @@ func fetchNewGo(timeout time.Duration) {
 	}
 	run(func() {
 		defer newFetches.Unlock()
-		fetchDue(due, timeout)
+		fetchDue(context.Background(), due, timeout)
 	})
 }
 
@@ -752,13 +778,13 @@ func FetchNew(timeout time.Duration) (missing bool) {
 	defer newRunning.Add(-1)
 	newFetches.Lock()
 	defer newFetches.Unlock()
-	return fetchNewHeld(timeout)
+	return fetchNewHeld(context.Background(), timeout)
 }
 
 // fetchNewHeld is FetchNew with newFetches held.
-func fetchNewHeld(timeout time.Duration) (missing bool) {
+func fetchNewHeld(ctx context.Context, timeout time.Duration) (missing bool) {
 	due, skipped := newDue(All())
-	if fetchDue(due, timeout) {
+	if fetchDue(ctx, due, timeout) {
 		missing = true
 	}
 	// one waiting to be asked again, unless another's fetch listed it
@@ -807,20 +833,23 @@ func newDue(ps []Provider) (due, skipped []newFetch) {
 
 // fetchDue asks each of due for its list, each for at most timeout, and
 // reports whether one failed; newFetches held.
-func fetchDue(due []newFetch, timeout time.Duration) (failed bool) {
+func fetchDue(ctx context.Context, due []newFetch, timeout time.Duration) (failed bool) {
 	for _, f := range due {
+		if ctx.Err() != nil {
+			return true
+		}
 		p := f.p
 		// listed since by another's fetch, as a plugin's accounts are
 		if _, ok := p.Listed(); ok && !f.decide {
 			continue
 		}
 		newFetches.m[p.ID] = time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		fctx, cancel := context.WithTimeout(ctx, timeout)
 		var err error
 		if f.decide && p.Account == nil {
-			_, err = p.fetchDecide(p.ownRequests(p.Via(ctx), probelog.KindList))
+			_, err = p.fetchDecide(p.ownRequests(p.Via(fctx), probelog.KindList))
 		} else {
-			_, err = p.Fetch(ctx)
+			_, err = p.Fetch(fctx)
 		}
 		if err != nil {
 			log.Println(p.ID + ": " + err.Error())
@@ -1313,6 +1342,11 @@ func (p Provider) planModels(ms []catalog.Model) []catalog.Model {
 			}
 			out = append(out, m)
 		}
+		if p.defaultPlanCatalog() != "" {
+			// A plan's own limits precede the all-provider defaults below;
+			// the region's explicit image input still has the last word
+			out = catalog.Decorate(out, catalogsOf(p.Catalogs()))
+		}
 	}
 	if len(free) == 0 && p.IsCline() {
 		// as Cline's desktop app last listed them
@@ -1449,9 +1483,10 @@ func (p Provider) fixV1(ctx context.Context, base, at string) string {
 
 // servesAtBase reports whether p's OpenAI URL that is base has its
 // endpoint there: a POST of an empty body to base/chat/completions (or
-// /responses) that is answered with anything but 404 or 405 — a 400 for the
-// missing model, a 401 for the key — names a route that exists. A request
-// that fails to connect says nothing, and is taken as the URL being right.
+// /responses) that is answered with anything but 404, 405 or a web page
+// served 200 — a 400 for the missing model, a 401 for the key — names a
+// route that exists. A request that fails to connect says nothing, and is
+// taken as the URL being right.
 func (p Provider) servesAtBase(ctx context.Context, base string) bool {
 	for _, e := range []struct{ at, end string }{{p.Chat, "/chat/completions"}, {p.Responses, "/responses"}} {
 		if strings.TrimRight(strings.TrimSpace(e.at), "/") != base {
@@ -1472,9 +1507,16 @@ func (p Provider) servesAtBase(ctx context.Context, base string) bool {
 			cancel()
 			return true
 		}
-		io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+		// a relay's site answers any path its API isn't at 200 with its
+		// own page (new-api's and one-api's web app): no route of the
+		// API's (sarosaka1023 on X)
+		res = NotAnAPIReply(res, "")
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<16))
 		res.Body.Close()
 		cancel()
+		if res.StatusCode == http.StatusBadGateway && ServedPage(string(b)) {
+			continue
+		}
 		if res.StatusCode != http.StatusNotFound && res.StatusCode != http.StatusMethodNotAllowed {
 			return true
 		}
@@ -1827,8 +1869,8 @@ const pickWait = time.Hour
 
 // Exposed lists the models magpie offers to agents for this provider: the
 // user's picks; else the preset's; else everything, when that is few, the
-// newest of each family only under Best in family; none after Select none
-// (ServesNone).
+// newest of each family only under Best in family, every free one only
+// under Free only; none after Select none (ServesNone).
 func (p Provider) Exposed() []catalog.Model {
 	if p.ServesNone() || p.waitsForPicks() {
 		return nil
@@ -1898,6 +1940,11 @@ func (p Provider) ExposedOf(avail []catalog.Model) []catalog.Model {
 	if p.BestInFamily {
 		avail = catalog.BestInFamily(avail)
 	}
+	// Free only: every model the list marks free, none of them cut at
+	// manyModels, as the picks the editor's Free only button made weren't
+	if p.FreeOnly {
+		return p.FreeOf(settings.Shared(), avail)
+	}
 	// another magpie's list is already the models its user exposed
 	if len(avail) <= manyModels || p.IsRemoteMagpie() {
 		return avail
@@ -1920,6 +1967,33 @@ func (p Provider) servable(avail []catalog.Model) []catalog.Model {
 // whichever mode is on, so the editor can draw them before it is saved.
 func (p Provider) NewestInFamily(avail []catalog.Model) []catalog.Model {
 	return catalog.BestInFamily(p.servable(avail))
+}
+
+// FreeOf is the models of avail p marks free (ListsFree): what Free only
+// serves of the vendor's list, in its order.
+func (p Provider) FreeOf(s settings.Settings, avail []catalog.Model) []catalog.Model {
+	r := p.Pricer()
+	out := make([]catalog.Model, 0, len(avail))
+	for _, m := range avail {
+		if r.ListsFree(s, m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// ListsFree says m is free on the Pricer's provider as the editor's FREE
+// badge says it (namedFree in app.js): its vendor's word (catalog.Model's
+// Free), a name that says free (catalog.NamedFree: OpenRouter's :free), or
+// a $0 price there (Prices' PricedFree, the user's own price first). The
+// cheap reads come first: a price is looked up only for a model neither
+// says free.
+func (r Pricer) ListsFree(s settings.Settings, m catalog.Model) bool {
+	if m.Free || catalog.NamedFree(m.ID, m.Name) {
+		return true
+	}
+	_, _, free := r.Prices(s, m.ID)
+	return free
 }
 
 // Listing is a provider's models as the Providers page draws them: the
@@ -2880,8 +2954,13 @@ func (p Provider) factoryFastPrice(model string) (catalog.Price, bool) {
 // and stood before xiaomi's own prices, so a pay-as-you-go call was
 // counted at $0 (#1873, mengyianx).
 // Zhipu's and Z.ai's GLM Coding Plan catalogs list theirs at $0 too.
+// Volcengine's, MiniMax's, Alibaba's and Tencent's Coding Plans, Alibaba's
+// Token Plans, Kuae's, SCnet's and Umans' do too (#7571). Tencent's Token
+// Plan has nonzero list prices and remains a price source.
 var membershipCatalogs = append(slices.Clone(kimiCodePlans), "xiaomi-token-plan-cn", "xiaomi-token-plan-sgp", "xiaomi-token-plan-ams",
-	"zhipuai-coding-plan", "zai-coding-plan")
+	"zhipuai-coding-plan", "zai-coding-plan", "volcengine-coding-plan", "minimax-coding-plan", "minimax-cn-coding-plan",
+	"alibaba-coding-plan", "alibaba-coding-plan-cn", "alibaba-token-plan", "alibaba-token-plan-cn", "tencent-coding-plan",
+	"kuae-cloud-coding-plan", "scnet-token-plan", "umans-ai-coding-plan")
 
 // kimiCodePlans are Kimi Code's membership catalogs, whose models are
 // priced as the Kimi API's (kimiCodeAPI).
@@ -2921,11 +3000,25 @@ var kimiCodeAPI = map[string]string{
 
 // MakerPrice is a model's list price as the first vendor among the presets
 // that makes the models it serves lists it; for a call whose provider has
-// gone since.
+// gone since, or never was one of magpie's (Claude Code's own session).
+// A Claude model no catalog lists is at Anthropic's price as it told
+// Claude Code (claudeCodePrice), as ListPrice prices it for the anthropic
+// provider: Anthropic makes it, so that is its maker's price, and a call
+// made from Claude Code itself is not left unpriced (hagimix on X).
 func MakerPrice(model string) (catalog.Price, bool) {
-	for _, m := range pricedNames(model) {
+	names := pricedNames(model)
+	for _, m := range names {
 		if pr, ok := makerListPrice(m); ok {
 			return agyScoped(model, pr), true
+		}
+	}
+	for _, m := range names {
+		// as a vendor spells it too: anthropic/claude-mythos-5-3
+		if i := strings.LastIndexByte(m, '/'); i >= 0 {
+			m = m[i+1:]
+		}
+		if pr, ok := claudeCodePrice(m); ok {
+			return pr, true
 		}
 	}
 	if f, ok := mythosFable(model); ok {
@@ -3596,6 +3689,11 @@ func PricedName(model string) string {
 	n := pricedNames(model)
 	for _, name := range n {
 		if _, ok := makerListPrice(name); ok {
+			return name
+		}
+	}
+	for _, name := range n {
+		if _, ok := claudeCodePrice(name); ok {
 			return name
 		}
 	}

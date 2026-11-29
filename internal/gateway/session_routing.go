@@ -316,7 +316,7 @@ func (s *Server) mediaCandidates(cands []candidate, pl planned, from provider.Pr
 	return cands, pl, ""
 }
 
-func (s *Server) overrideEligibility(o *SessionOverrideTrace, cands []candidate, pl planned, isGroup bool, from provider.Protocol, body []byte, described bool, pin string) string {
+func (s *Server) overrideEligibility(o *SessionOverrideTrace, cands []candidate, pl planned, isGroup bool, from provider.Protocol, body []byte, described bool, pin string, pinOffOK bool) string {
 	if isGroup {
 		cands, pl, _ = s.mediaCandidates(cands, pl, from, body, described)
 		if !o.has(cands) {
@@ -324,7 +324,7 @@ func (s *Server) overrideEligibility(o *SessionOverrideTrace, cands []candidate,
 		}
 	}
 	if pin != "" {
-		cands, pl, _, _ = pinTo(pin, cands, pl)
+		cands, pl, _, _ = pinTo(pin, cands, pl, from, pinOffOK)
 		if !o.has(cands) {
 			return "account pin excludes the provider"
 		}
