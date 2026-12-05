@@ -67,6 +67,20 @@ const Every = 3 * time.Minute
 // Parts, in the order they are told.
 var Parts = []string{"providers", "settings", "profiles", "agents", "library"}
 
+// agentFilesPart is the agents' own settings (Config.AgentFiles): a part
+// of a sync only for a computer that turned it on, so it is never listed
+// as left out (left) for one that hasn't.
+const agentFilesPart = "agentfiles"
+
+// parts are the parts merged one by one with c: Parts, and the agents'
+// own settings when they go.
+func (c Config) parts() []string {
+	if c.AgentFiles {
+		return append(slices.Clone(Parts), agentFilesPart)
+	}
+	return Parts
+}
+
 // Config is the sync's setup, kept in sync.json beside magpie's other
 // files, readable by the user alone, as provider keys are. An s3://bucket/prefix
 // address is an S3-compatible bucket, User its access key ID and Password
@@ -83,6 +97,13 @@ type Config struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	// Container is a container's address as the Azure portal gives it,
+	// a SAS token after it or not, which Configure and PreviewWith read
+	// into URL, Endpoint and Password (ParseAzureContainer): never saved.
+	// Azure Blob's Endpoint is its Blob service when it isn't the
+	// account's own at blob.core.windows.net, and Password its SAS token
+	// or account key.
+	Container string `json:"container,omitempty"`
 	// GitHub alone: an empty branch uses the repository's default branch.
 	Branch string `json:"branch,omitempty"`
 	// GitHub alone: who the sync's commits are by, its author and
@@ -104,6 +125,13 @@ type Config struct {
 	// Library is whether the library goes too; nil, as in a setup made
 	// before it could, is yes
 	Library *bool `json:"library,omitempty"`
+	// Skills and MCP are whether the library's skills and its MCP servers
+	// go with it; nil, as in a setup made before the choice, is yes. One
+	// left out stays as it is on this computer, and the server's goes on
+	// as it was for the computers that sync it (GenevaVelm7852 on X: one
+	// library on Ubuntu and on Windows 11, each keeping its own servers).
+	Skills *bool `json:"skills,omitempty"`
+	MCP    *bool `json:"mcp,omitempty"`
 	// Memory is whether memory goes too (memory.Combine says how two
 	// computers' are merged); nil, as in a setup made before it could,
 	// is yes
@@ -124,6 +152,13 @@ type Config struct {
 	// copy goes on as it was for the computers that sync them. None, as
 	// in a setup made before the choice, leaves none out.
 	SignInsExcept []string `json:"signInsExcept,omitempty"`
+	// AgentFiles is whether the agents' own settings go too: Claude Code's
+	// settings.json, Codex's config.toml and Pi's settings.json, key by
+	// key, without magpie's keys, the Library's or any secret
+	// (library.CollectAgentFiles). Off unless the user turns it on; put in
+	// here, a key is never taken out and each file is copied aside first
+	// (library.PutAgentFiles).
+	AgentFiles bool `json:"agentFiles,omitempty"`
 	// ProviderSettingsHere keeps each provider's settings on this
 	// computer, so only the list and the keys sync (provider.WithoutSettings;
 	// StudyingPython on X: "只希望同步供应商的key和列表，不希望同步供应商设置"):
@@ -221,6 +256,15 @@ func (old Config) saved(c Config) Config {
 
 func (c Config) library() bool { return c.Library == nil || *c.Library }
 
+// libOff is the library's parts c leaves out (library.Parts); none when
+// the library itself isn't synced.
+func (c Config) libOff() []string {
+	if !c.library() {
+		return nil
+	}
+	return backup.LibraryOff(c.Skills, c.MCP)
+}
+
 func (c Config) memoryOn() bool { return c.Memory == nil || *c.Memory }
 
 // yes is a part's choice, nil (a setup from before it could be made) yes.
@@ -243,6 +287,9 @@ func (c Config) Kind() string {
 	}
 	if c.S3() {
 		return "S3"
+	}
+	if c.Azure() {
+		return "Azure"
 	}
 	return "WebDAV"
 }
@@ -277,6 +324,9 @@ type state struct {
 	Local  map[string]string `json:"local,omitempty"`
 	Remote map[string]string `json:"remote,omitempty"`
 	Usage  *usageState       `json:"usage,omitempty"`
+	// Agents is this computer's agents as put, and the others' brought in
+	// (agents.go)
+	Agents *agentsState `json:"agents,omitempty"`
 	// Undo is the file the last Restore kept this computer's setup in, from
 	// just before it: Undo brings it back
 	Undo string `json:"undo,omitempty"`
@@ -290,6 +340,10 @@ type state struct {
 	// one cut off on the way (#8129) leaves the server a half file only
 	// this computer can tell for its own
 	Sending *sending `json:"sending,omitempty"`
+	// justRead is the server's file as a run read it last, never saved:
+	// Sync now from a preview checks the preview again and then syncs,
+	// and the file the check read is the sync's when it is still there
+	justRead *read
 	// Brought is each agent field's value as the last sync that changed it
 	// here wrote it, Replaced the value picked here that it wrote over,
 	// and Own the fields put back to that value since: this computer's
@@ -309,6 +363,10 @@ type state struct {
 	// the same reason as Here: turning it on or off is no change on either
 	// side.
 	Settings bool `json:"providerSettings,omitempty"`
+	// LibHere is the library's parts the last sync left out
+	// (Config.libOff), for the same reason: turning one off is no change
+	// on either side.
+	LibHere []string `json:"libraryHere,omitempty"`
 	// SignIns is the sign-ins (id → hash) the last sync left both on the
 	// server and here: one gone from a side since was removed there. Nil
 	// when not known (never synced with them, or a blind write went
@@ -332,6 +390,12 @@ type state struct {
 	// yet. Both are said on the Settings page, never a silent success.
 	LibraryLeft     []string          `json:"libraryLeft,omitempty"`
 	LibraryProblems []library.Problem `json:"libraryProblems,omitempty"`
+	// Proxies says the saved proxies the server's file carries were put in
+	// here. A magpie before #8634 brought the providers in without them,
+	// so a provider choosing "@id" was left naming a proxy this computer
+	// lacked; a state from it has this false, and the next sync puts the
+	// server's in once, whatever changed (healProxies).
+	Proxies bool `json:"proxies,omitempty"`
 }
 
 // blind is a write the server didn't check: the file it wrote (Sum), and
@@ -351,16 +415,18 @@ type blind struct {
 }
 
 // sending is a write of the backup this computer began, told by its head:
-// the bytes through the random salt and nonce up to the "data" key, which
-// no other write shares, hashed. Size is the whole write's, and Over the
+// the bytes through the random nonce up to the "data" key, which no other
+// write shares, hashed (Head) and as they are (Begin: nothing secret, the
+// file's own first bytes). Size is the whole write's, and Over the
 // server's file it went over (state.Sum then), "" when there was none.
 // A server file that begins with that head and is shorter is this write,
 // cut off, and nothing but this computer's own merge over Over was lost.
 type sending struct {
-	Head string `json:"head"`
-	N    int    `json:"n"`
-	Size int    `json:"size"`
-	Over string `json:"over,omitempty"`
+	Head  string `json:"head"`
+	N     int    `json:"n"`
+	Size  int    `json:"size"`
+	Over  string `json:"over,omitempty"`
+	Begin string `json:"begin,omitempty"`
 }
 
 // sendingOf is sealed as a write that may be cut off; nil when it has no
@@ -371,12 +437,48 @@ func sendingOf(sealed []byte, over string) *sending {
 		return nil
 	}
 	n := i + len(`"data"`)
-	return &sending{Head: sum(sealed[:n]), N: n, Size: len(sealed), Over: over}
+	return &sending{Head: sum(sealed[:n]), N: n, Size: len(sealed), Over: over, Begin: string(sealed[:n])}
 }
 
-// cut is whether data is this write cut short.
+// cut is whether data is this write cut short: past its head, the head is
+// this write's; inside it, data is the head's beginning; and with nothing
+// at all, the write is all that can have left it while it was under way.
+// A server that makes the file as a write begins and keeps nothing of a
+// dropped one leaves 0 bytes (Koofr, char1es_lu on X), and a cut can end
+// before the "data" key as well as after it. A state saved before Begin
+// was kept takes a file that begins like a backup there.
 func (s *sending) cut(data []byte) bool {
-	return s != nil && len(data) > s.N && len(data) < s.Size && sum(data[:s.N]) == s.Head
+	if s == nil || len(data) >= s.Size {
+		return false
+	}
+	if len(data) >= s.N {
+		return sum(data[:s.N]) == s.Head
+	}
+	if s.Begin != "" {
+		return strings.HasPrefix(s.Begin, string(data))
+	}
+	return len(data) == 0 || backupHead(data)
+}
+
+// temps is a server that writes through a temporary file (dav.go): the
+// one a write cut off left there is removed once the write is over.
+type temps interface {
+	dropTemp(ctx context.Context, s *sending)
+}
+
+// ended is the write st.Sending was over, the server's file now read
+// whole, or as it was last read: what the write left behind is removed,
+// and a damaged file the server holds later is no longer taken for it.
+// Left there, a write that never reached the server (a computer offline)
+// would claim a file another computer's write cut short afterwards.
+func (st *state) ended(ctx context.Context, d remote) {
+	if st.Sending == nil {
+		return
+	}
+	if t, ok := d.(temps); ok {
+		t.dropTemp(ctx, st.Sending)
+	}
+	st.Sending = nil
 }
 
 func path(name string) string { return filepath.Join(settings.Dir(), name) }
@@ -406,6 +508,10 @@ func Load() (Config, bool) {
 func Configure(c Config) error {
 	c.Other = nil // kept here, never given
 	c.Servers = nil
+	c, err := c.fromContainer()
+	if err != nil {
+		return err
+	}
 	c.URL, c.User = strings.TrimSpace(c.URL), strings.TrimSpace(c.User)
 	c.Endpoint, c.Region = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Region)
 	c.Branch = strings.TrimSpace(c.Branch)
@@ -414,7 +520,13 @@ func Configure(c Config) error {
 		c.GitName, c.GitEmail = "", "" // the default as typed stays the default
 	}
 	if !c.S3() { // WebDAV's own: nothing of an S3 setup left behind
-		c.Endpoint, c.Region, c.PathStyle = "", "", false
+		if !c.Azure() {
+			c.Endpoint = ""
+		}
+		c.Region, c.PathStyle = "", false
+	}
+	if c.Azure() { // a SAS token or key, no user; a SAS URL is its token
+		c.User, c.Password = "", azureToken(c.Password)
 	}
 	if !c.GitHub() {
 		c.Branch, c.GitName, c.GitEmail = "", "", ""
@@ -442,6 +554,9 @@ func Configure(c Config) error {
 				}
 				if c.S3() {
 					return fmt.Errorf("type the secret for the access key %s on %s: the one saved is only used with the server and key it was given for", c.User, c.server())
+				}
+				if c.Azure() {
+					return fmt.Errorf("type a SAS token or account key for %s: the one saved is only used with the storage account it was given for", c.server())
 				}
 				who := c.server()
 				if c.User != "" {
@@ -477,6 +592,9 @@ func Configure(c Config) error {
 		if c.S3() && c.Password == "" {
 			return fmt.Errorf("type the secret for the access key %s", c.User)
 		}
+		if c.Azure() && c.Password == "" {
+			return errors.New("Azure Blob sync needs a SAS token for the container, with Read, Add, Create, Write, Delete and List, or the storage account's key")
+		}
 		if c.Passphrase == "" {
 			return errors.New("sync needs a passphrase: the file is sealed with it before it leaves this computer")
 		}
@@ -488,6 +606,9 @@ func Configure(c Config) error {
 			// secret): with it, it could open the file
 			if c.S3() {
 				return errors.New("the passphrase is the access key's secret: the S3 server holds it, and could open the file with it. Pick a passphrase of its own")
+			}
+			if c.Azure() {
+				return errors.New("the passphrase is the SAS token or account key: Azure holds it, and could open the file with it. Pick a passphrase of its own")
 			}
 			return errors.New("the passphrase is the server's password: the server is sent the password, and could open the file with it. Pick a passphrase of its own")
 		}
@@ -511,9 +632,14 @@ func Check(c Config) error {
 }
 
 // server is the host c's password or secret goes with: the WebDAV
-// address's, or the S3 endpoint's (AWS's when none is given).
+// address's, the S3 endpoint's (AWS's when none is given), or the Azure
+// storage account's Blob service.
 func (c Config) server() string {
 	a := strings.TrimSpace(c.URL)
+	if c.Azure() {
+		account, _, _ := azureParts(c.URL)
+		a = azureEndpoint(c.Endpoint, account)
+	}
 	if c.S3() {
 		if strings.TrimSpace(c.Endpoint) == "" {
 			return "AWS"
@@ -561,6 +687,11 @@ func (c Config) sameAccount(o Config) bool {
 		b, eb := newGitHub(o)
 		return c.GitHub() && o.GitHub() && ea == nil && eb == nil && strings.EqualFold(a.repo, b.repo)
 	}
+	if c.Azure() || o.Azure() { // one storage account, whatever the container
+		ca, _, _ := azureParts(c.URL)
+		oa, _, _ := azureParts(o.URL)
+		return c.Azure() && o.Azure() && ca == oa && strings.EqualFold(azureEndpoint(c.Endpoint, ca), azureEndpoint(o.Endpoint, oa))
+	}
 	if c.S3() || o.S3() { // one access key at one endpoint, whatever the bucket
 		return c.S3() && o.S3() && strings.TrimSpace(c.User) == strings.TrimSpace(o.User) &&
 			strings.EqualFold(s3Endpoint(c.Endpoint, ""), s3Endpoint(o.Endpoint, ""))
@@ -590,11 +721,12 @@ func Off() error {
 			os.Remove(path("sync-state.json"))
 			os.Remove(path(cacheName))
 		} else {
-			st.Error, st.Notice, st.Undo, st.Usage, st.Applied = "", nil, "", nil, nil
+			st.Error, st.Notice, st.Undo, st.Usage, st.Applied, st.Agents = "", nil, "", nil, nil, nil
 			saveState(st)
 		}
-		usage.DropAllShared()   // the others' usage came by sync: it goes with it (#542)
-		defer filememo.Forget() // read again, where a request holds it
+		usage.DropAllShared()          // the others' usage came by sync: it goes with it (#542)
+		library.SetElsewhere(nil, nil) // and so did the others' agents (agents.go)
+		defer filememo.Forget()        // read again, where a request holds it
 		if err := os.Remove(path("sync.json")); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -611,11 +743,16 @@ type View struct {
 	PassphraseSet bool   `json:"passphraseSet,omitempty"`
 	Keys          bool   `json:"keys"`
 	Agents        bool   `json:"agents"`
-	Kind          string `json:"kind,omitempty"` // "webdav", "s3" or "github", when on
+	Kind          string `json:"kind,omitempty"` // "webdav", "s3", "github" or "azure", when on
 	Endpoint      string `json:"endpoint,omitempty"`
-	Region        string `json:"region,omitempty"`
-	PathStyle     bool   `json:"pathStyle,omitempty"`
-	Branch        string `json:"branch,omitempty"`
+	// Container is Azure Blob's container as the portal names it, with
+	// its prefix and no token, and AccountKey whether the saved secret is
+	// the account's key rather than a SAS token (azureView)
+	Container  string `json:"container,omitempty"`
+	AccountKey bool   `json:"accountKey,omitempty"`
+	Region     string `json:"region,omitempty"`
+	PathStyle  bool   `json:"pathStyle,omitempty"`
+	Branch     string `json:"branch,omitempty"`
 	// GitName and GitEmail are who GitHub sync commits as, none for
 	// CommitDefault (Config.GitName)
 	GitName  string `json:"gitName,omitempty"`
@@ -623,15 +760,21 @@ type View struct {
 	// CommitDefault is who GitHub sync commits as when no one is named
 	CommitDefault CommitAs `json:"commitDefault"`
 	Library       bool     `json:"library"`
-	Memory        bool     `json:"memory"`
-	Providers     bool     `json:"providers"`
-	Settings      bool     `json:"settings"`
-	Profiles      bool     `json:"profiles"`
-	Usage         bool     `json:"usage,omitempty"`
-	SignIns       bool     `json:"signIns,omitempty"`
+	// Skills and MCP: the library's skills and MCP servers go with it
+	// (Config.Skills, MCP)
+	Skills    bool `json:"skills"`
+	MCP       bool `json:"mcp"`
+	Memory    bool `json:"memory"`
+	Providers bool `json:"providers"`
+	Settings  bool `json:"settings"`
+	Profiles  bool `json:"profiles"`
+	Usage     bool `json:"usage,omitempty"`
+	SignIns   bool `json:"signIns,omitempty"`
 	// SignInsExcept are the subscriptions whose sign-ins stay out
 	// (Config.SignInsExcept)
 	SignInsExcept []string `json:"signInsExcept,omitempty"`
+	// AgentFiles is whether the agents' own settings go (Config.AgentFiles)
+	AgentFiles bool `json:"agentFiles,omitempty"`
 	// ProviderSettingsHere is whether the providers' settings stay on
 	// this computer (Config.ProviderSettingsHere)
 	ProviderSettingsHere bool `json:"providerSettingsHere,omitempty"`
@@ -672,11 +815,13 @@ type View struct {
 
 // OtherView is the other kind's server as the Settings page shows it.
 type OtherView struct {
-	Kind        string `json:"kind"` // "webdav", "s3" or "github"
+	Kind        string `json:"kind"` // "webdav", "s3", "github" or "azure"
 	URL         string `json:"url"`
 	User        string `json:"user,omitempty"`
 	PasswordSet bool   `json:"passwordSet,omitempty"`
 	Endpoint    string `json:"endpoint,omitempty"`
+	Container   string `json:"container,omitempty"`
+	AccountKey  bool   `json:"accountKey,omitempty"`
 	Region      string `json:"region,omitempty"`
 	PathStyle   bool   `json:"pathStyle,omitempty"`
 	Branch      string `json:"branch,omitempty"`
@@ -694,11 +839,12 @@ type CommitAs struct {
 func Status() View {
 	c, ok := Load()
 	if !ok {
-		return View{Keys: true, Agents: true, Library: true, Memory: true, Providers: true, Settings: true, Profiles: true, CommitDefault: commitDefault}
+		return View{Keys: true, Agents: true, Library: true, Skills: true, MCP: true, Memory: true, Providers: true, Settings: true, Profiles: true, CommitDefault: commitDefault}
 	}
 	st := loadState()
 	v := View{On: true, URL: c.URL, User: c.User, PasswordSet: c.Password != "", PassphraseSet: c.Passphrase != "",
 		Keys: c.Keys, Agents: c.Agents, Library: c.library(), Memory: c.memoryOn(), Error: st.Error, Notice: st.Notice,
+		Skills: yes(c.Skills), MCP: yes(c.MCP),
 		Providers: c.syncs("providers"), Settings: c.syncs("settings"), Profiles: c.syncs("profiles"),
 		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail, CommitDefault: commitDefault,
@@ -726,21 +872,37 @@ func Status() View {
 		}
 	}
 	v.Usage, v.SignIns, v.SignInsExcept, v.ProviderSettingsHere = c.Usage, c.SignIns, c.SignInsExcept, c.ProviderSettingsHere
+	v.AgentFiles = c.AgentFiles
 	if c.Agents {
 		v.Own = ownFields(st)
 	}
+	v.Container, v.AccountKey = c.azureView()
 	if o := c.Other; o != nil {
 		v.Other = &OtherView{Kind: strings.ToLower(o.config().Kind()), URL: o.URL, User: o.User, PasswordSet: o.Password != "",
 			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
+		v.Other.Container, v.Other.AccountKey = o.config().azureView()
 	}
 	for kind, s := range c.Servers {
 		if v.Servers == nil {
 			v.Servers = map[string]OtherView{}
 		}
-		v.Servers[kind] = OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
+		ov := OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
 			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
+		ov.Container, ov.AccountKey = s.config().azureView()
+		v.Servers[kind] = ov
 	}
 	return v
+}
+
+// azureView is an Azure Blob setup's container address, as the Settings
+// form shows it, and whether its secret is the account's key; none for
+// another kind.
+func (c Config) azureView() (container string, accountKey bool) {
+	if !c.Azure() {
+		return "", false
+	}
+	_, key, _ := azureSecret(c.Password)
+	return c.AzureContainerURL(), key != nil
 }
 
 var commitDefault = CommitAs{DefaultCommitName, DefaultCommitEmail}
@@ -791,6 +953,12 @@ func stateKey(c Config) string {
 // readable by the user alone: a sync that finds it unchanged on the server
 // but something changed here merges with it, rather than reading it again.
 const cacheName = "sync-server" + backup.Ext
+
+// read is a file read from the server, with its version.
+type read struct {
+	data []byte
+	v    version
+}
 
 // remember keeps data as the server's file last seen.
 func remember(data []byte) {
@@ -889,9 +1057,10 @@ func syncNow(ctx context.Context, force bool, expect string) error {
 	}
 	st := loadState()
 	if st.Key != stateKey(c) { // another folder or passphrase: start afresh
-		st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Follow: st.Follow, Here: st.Here, Settings: st.Settings}
+		st = state{Key: stateKey(c), Brought: st.Brought, Replaced: st.Replaced, Own: st.Own, Follow: st.Follow, Here: st.Here, Settings: st.Settings, LibHere: st.LibHere}
 	}
 	if expect != "" { // what the user saw previewed, or nothing
+		st.justRead = &read{}
 		p, err := preview(ctx, c, st)
 		if err != nil {
 			return err
@@ -914,6 +1083,7 @@ func syncNow(ctx context.Context, force bool, expect string) error {
 	} else {
 		st.Last = time.Now()
 		shareUsage(ctx, c, &st, force)
+		shareAgents(ctx, c, &st, force)
 	}
 	saveState(st)
 	return err
@@ -1025,6 +1195,9 @@ func collect(c Config) (backup.Bundle, error) {
 		// the subscriptions left out here never go up
 		b.SignIns, _ = b.SignIns.Except(c.SignInsExcept)
 	}
+	if err == nil && c.AgentFiles {
+		backup.WithAgentFiles(&b)
+	}
 	return b, err
 }
 
@@ -1085,6 +1258,11 @@ func hashes(b backup.Bundle) map[string]string {
 		c.Plugins = nil
 		lib = &c
 	}
+	if lib != nil && lib.SkillGroups != nil && len(*lib.SkillGroups) == 0 { // as before them, without one
+		c := *lib
+		c.SkillGroups = nil
+		lib = &c
+	}
 	out := map[string]string{
 		"providers": h(providers),
 		"settings":  settingsHash,
@@ -1098,6 +1276,9 @@ func hashes(b backup.Bundle) map[string]string {
 	if b.Memory != nil { // as before it, without it
 		out["memory"] = b.Memory.Hash()
 	}
+	if b.AgentFiles != nil { // as before them, without them
+		out[agentFilesPart] = h(*b.AgentFiles)
+	}
 	return out
 }
 
@@ -1107,24 +1288,37 @@ func syncedProviders(ps []provider.Provider) []provider.Provider {
 	ps = slices.Clone(ps)
 	for i := range ps {
 		ps[i].KeepLogin, ps[i].KeepLoginAs, ps[i].SwitchOnly, ps[i].RestartApp = false, "", false, false
-		ps[i].KeepSelf, ps[i].AutoSwitch = false, false
+		ps[i].KeepSelf, ps[i].AutoSwitch, ps[i].AutoSwitchSet = false, false, false
 	}
 	return ps
 }
 
-// unset says whether b holds nothing of its own in part p: no provider
-// or routing group, settings as a new magpie has them, no profile, a
-// library with nothing in it. A computer joining a folder whose file's
-// part is unset is joining a folder whose first writer had none of that
-// part, not one where it was removed (#5642): a part is said unset only
-// when nothing a user made is in it, so a part with anything in it is
-// merged as before. The agents' part is never unset: it holds the models
-// every installed agent reads as it is now, set up or not.
+// unset says whether b holds nothing of its own in part p: no provider,
+// routing group, proxy, search API or plugin, settings as a new magpie
+// has them with no gateway key or account group, no profile, a library
+// with nothing in it (libraryUnset). A computer joining a folder whose
+// file's part is unset is joining a folder whose first writer had none
+// of that part, not one where it was removed (#5642): a part is said
+// unset only when nothing a user made is in it, so a part with anything
+// in it is merged as before. Every kind of thing a part carries counts,
+// or a computer with only that kind (#8931: the library's environment
+// variables) loses it to an empty computer that synced first. The
+// agents' part is never unset: it holds the models every installed
+// agent reads as it is now, set up or not.
 func unset(b backup.Bundle, p string) bool {
 	switch p {
 	case "providers":
-		return len(b.Providers) == 0 && len(b.Groups) == 0 && (b.Proxies == nil || len(*b.Proxies) == 0)
+		// the providers' pictures and their order name providers: with
+		// none, nothing of them is left to keep
+		return len(b.Providers) == 0 && len(b.Groups) == 0 && (b.Proxies == nil || len(*b.Proxies) == 0) &&
+			(b.Searches == nil || len(*b.Searches) == 0) && (b.Plugins == nil || len(*b.Plugins) == 0)
 	case "settings":
+		if b.GatewayKeys != nil && slices.ContainsFunc(*b.GatewayKeys, func(k access.Key) bool { return !k.LAN }) {
+			return false // the LAN key is each computer's own default one
+		}
+		if b.AccountGroups != nil && len(*b.AccountGroups) > 0 {
+			return false
+		}
 		var s settings.Settings
 		if b.Settings != nil {
 			s = *b.Settings
@@ -1138,25 +1332,48 @@ func unset(b backup.Bundle, p string) bool {
 	case "profiles":
 		return len(b.Profiles) == 0
 	case "library":
-		l := b.Library
-		if l == nil {
+		if b.Library == nil {
 			return false // from a magpie before the library went: handled apart
 		}
-		for _, t := range l.Texts {
-			if strings.TrimSpace(t) != "" {
-				return false
-			}
-		}
-		for _, t := range l.Extra {
-			if strings.TrimSpace(t) != "" {
-				return false
-			}
-		}
-		return len(l.MCP) == 0 && len(l.Skills) == 0 &&
-			(l.Subagents == nil || len(*l.Subagents) == 0) && (l.Commands == nil || len(*l.Commands) == 0) && (l.Rules == nil || len(*l.Rules) == 0) && (l.Hooks == nil || len(*l.Hooks) == 0) &&
-			(l.Bili == nil || strings.TrimSpace(*l.Bili) == "") && l.ClaudePlugins == nil && (l.Plugins == nil || len(*l.Plugins) == 0)
+		return libraryUnset(b.Library)
+	case agentFilesPart:
+		return b.AgentFiles == nil || !slices.ContainsFunc(*b.AgentFiles, func(f library.AgentFile) bool { return len(f.Keys) > 0 })
 	}
 	return false
+}
+
+// libraryUnset says whether l has nothing the user put in it: no text,
+// server, skill, skill group, subagent, command, rule, hook, environment
+// variable, plugin, Claude plugin or billion-context file, memory left on
+// and no set of instructions but the default one. What is left out holds
+// nothing without those (the servers' icons, which agents the text goes
+// to) or says how the bundle was made (NoAgents, Without).
+// TestLibraryUnsetCountsEveryField fails on a field of library.Bundle
+// added without being counted here or said to hold nothing of its own.
+func libraryUnset(l *library.Bundle) bool {
+	blank := func(m map[string]string) bool {
+		for _, t := range m {
+			if strings.TrimSpace(t) != "" {
+				return false
+			}
+		}
+		return true
+	}
+	in := l.Instructions
+	return blank(l.Texts) && blank(l.Extra) && !in.NoMemory &&
+		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool { return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" }) &&
+		len(l.MCP) == 0 && len(l.Skills) == 0 && lenOf(l.SkillGroups) == 0 &&
+		lenOf(l.Subagents) == 0 && lenOf(l.Commands) == 0 && lenOf(l.Rules) == 0 && lenOf(l.Hooks) == 0 &&
+		lenOf(l.Env) == 0 && lenOf(l.Plugins) == 0 &&
+		(l.Bili == nil || strings.TrimSpace(*l.Bili) == "") && l.ClaudePlugins == nil
+}
+
+// lenOf is how many s holds, none when it is nil.
+func lenOf[T any](s *[]T) int {
+	if s == nil {
+		return 0
+	}
+	return len(*s)
 }
 
 func orEmpty[V any](m map[string]V) map[string]V {
@@ -1238,8 +1455,11 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 			copy := *s
 			copy.LANKey, copy.LANKeyID = to.Settings.LANKey, to.Settings.LANKeyID
 			copy.GitHubToken = to.Settings.GitHubToken
-			copy.BarkKey = to.Settings.BarkKey
-			copy.TelegramToken, copy.TelegramChat, copy.DiscordWebhook = to.Settings.TelegramToken, to.Settings.TelegramChat, to.Settings.DiscordWebhook
+			// each with the server it goes to (backup.Restore)
+			copy.BarkServer, copy.BarkKey = to.Settings.BarkServer, to.Settings.BarkKey
+			copy.TelegramToken, copy.TelegramChat, copy.TelegramAPI, copy.DiscordWebhook = to.Settings.TelegramToken, to.Settings.TelegramChat, to.Settings.TelegramAPI, to.Settings.DiscordWebhook
+			copy.PushoverToken, copy.PushoverUser = to.Settings.PushoverToken, to.Settings.PushoverUser
+			copy.DingTalkWebhook, copy.DingTalkSecret, copy.ServerChanKey = to.Settings.DingTalkWebhook, to.Settings.DingTalkSecret, to.Settings.ServerChanKey
 			copy.OTel.Headers = nil
 			if strings.TrimRight(strings.TrimSpace(copy.OTel.Endpoint), "/") == to.Settings.OTel.Endpoint {
 				copy.OTel.Headers = to.Settings.OTel.Headers
@@ -1273,6 +1493,8 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 		}
 		to.Library = lib
 		to.LibraryKeys = backup.Flag(keys || (to.LibraryKeys != nil && *to.LibraryKeys))
+	case agentFilesPart:
+		to.AgentFiles = takeAgentFiles(to.AgentFiles, from.AgentFiles)
 	}
 	to.Version = backup.BundleVersion // the merged bundle is a sync one, whatever the server's file was
 }
@@ -1301,6 +1523,8 @@ func changed(part string, keys bool) time.Time {
 		return mtime(profile.Path())
 	case "library":
 		return library.Changed()
+	case agentFilesPart:
+		return library.AgentFilesChanged()
 	}
 	var t time.Time
 	for _, a := range agent.Detected() {
@@ -1317,6 +1541,14 @@ func changed(part string, keys bool) time.Time {
 func bring(b backup.Bundle, part string, own map[string]bool) error {
 	switch part {
 	case "providers":
+		// the saved proxies first: the providers' "@id" choices name them,
+		// merged as a backup's are (settings.MergeProxies), their passwords
+		// when the providers' keys came (#8634)
+		if b.Proxies != nil {
+			if err := settings.RestoreProxies(*b.Proxies, providersKeys(b)); err != nil {
+				return fmt.Errorf("putting the saved proxies in: %w", err)
+			}
+		}
 		for name, data := range b.Icons {
 			if f := provider.IconFile(name); f != "" && len(data) <= provider.MaxIcon {
 				if _, err := os.Stat(f); err != nil {
@@ -1372,16 +1604,59 @@ func bring(b backup.Bundle, part string, own map[string]bool) error {
 		_, err := backup.Restore(b, backup.Parts{Agents: true})
 		return err
 	case "library":
-		_, err := bringLibrary(b)
+		_, err := bringLibrary(b, own)
+		return err
+	case agentFilesPart:
+		if b.AgentFiles == nil {
+			return nil
+		}
+		r, err := library.PutAgentFiles(*b.AgentFiles)
+		if err == nil && r != nil {
+			for _, p := range r.Problems {
+				log.Printf("sync: %s's settings: %s", p.Agent, p.Error)
+			}
+		}
 		return err
 	}
 	return nil
 }
 
+// providersKeys is whether b's providers part carries its credentials.
+func providersKeys(b backup.Bundle) bool {
+	return b.Keys || (b.ProvidersKeys != nil && *b.ProvidersKeys)
+}
+
+// healProxies is whether this sync must put the server's saved proxies in
+// though nothing changed: the last ones, from a magpie before #8634,
+// brought providers in without them (state.Proxies).
+func healProxies(c Config, st *state) bool {
+	return !st.Proxies && st.Local != nil && c.syncs("providers")
+}
+
+// takeAgentFiles is from's agents' settings over to's, an agent's that
+// couldn't be read where from was collected kept as to has it: unknown
+// there is not gone.
+func takeAgentFiles(to, from *[]library.AgentFile) *[]library.AgentFile {
+	if from == nil {
+		return to
+	}
+	out := slices.Clone(*from)
+	for i, f := range out {
+		if !f.Unread || to == nil {
+			continue
+		}
+		if j := slices.IndexFunc(*to, func(t library.AgentFile) bool { return t.Agent == f.Agent }); j >= 0 {
+			out[i] = (*to)[j]
+		}
+	}
+	return &out
+}
+
 // bringLibrary puts the library b carries here, and says what of it
 // couldn't be: a skill not fetched from its source yet, one kept as it was
-// changed here (library.Put).
-func bringLibrary(b backup.Bundle) ([]library.Problem, error) {
+// changed here (library.Put). The parts own keeps here stay as they are.
+func bringLibrary(b backup.Bundle, own map[string]bool) ([]library.Problem, error) {
+	b.Library = b.Library.Leaving(libOf(own)...)
 	r, err := backup.Restore(b, backup.Parts{Library: true})
 	return r.LibraryProblems, err
 }
@@ -1470,11 +1745,22 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		return err
 	}
 	// the file only if it changed since the last sync: one unchanged costs
-	// a request, not a download
-	data, ver, err := d.get(ctx, st.Server)
+	// a request, not a download. One read in full moments ago in this run
+	// (st.justRead) is asked for only if it changed since that read.
+	have, jr := st.Server, st.justRead
+	if jr != nil && jr.data != nil && jr.v.conditions() != nil {
+		have = jr.v
+	}
+	data, ver, err := d.get(ctx, have)
 	unchanged := errors.Is(err, errNotModified)
+	if unchanged && have != st.Server { // the file just read: as if read again
+		data, ver, err, unchanged = jr.data, jr.v, nil, false
+	}
 	if err != nil && !unchanged {
 		return err
+	}
+	if jr != nil && data != nil {
+		jr.data, jr.v = data, ver
 	}
 	// a blind write read back: the server still has it, or another
 	// computer's write went over it (blind)
@@ -1500,7 +1786,8 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	// the last sync had it in prev, as it is now in keep and afterW.
 	// The providers' settings kept here (Config.ProviderSettingsHere) are
 	// own the same way, as the last sync had them in prev (st.Settings).
-	prev := withSettings(withHere(maps.Clone(st.Own), st.Here), st.Settings)
+	// So are the library's parts left out here (Config.libOff, st.LibHere).
+	prev := withLib(withSettings(withHere(maps.Clone(st.Own), st.Here), st.Settings), st.LibHere)
 	if c.Agents {
 		noticeOwn(st, local.Agents)
 	}
@@ -1511,8 +1798,9 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	}
 	st.Follow = false
 	kept := hereOf(c, local)
-	moved := !slices.Equal(kept, st.Here) || st.Settings != c.ProviderSettingsHere
-	keep, afterW := withSettings(withHere(own, kept), c.ProviderSettingsHere), withSettings(withHere(after, kept), c.ProviderSettingsHere)
+	libOff := c.libOff()
+	moved := !slices.Equal(kept, st.Here) || st.Settings != c.ProviderSettingsHere || !slices.Equal(libOff, st.LibHere)
+	keep, afterW := withLib(withSettings(withHere(own, kept), c.ProviderSettingsHere), libOff), withLib(withSettings(withHere(after, kept), c.ProviderSettingsHere), libOff)
 	L := hashesOwn(local, prev)
 	// parts left out at the last sync and synced now: joined again
 	var rejoin []string
@@ -1520,6 +1808,11 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		if slices.Contains(Parts, p) && c.syncs(p) {
 			rejoin = append(rejoin, p)
 		}
+	}
+	// a part of the library left out at the last sync and synced now:
+	// the library joins again, that part by name (turnedOn, below)
+	if c.library() && !slices.Contains(rejoin, "library") && len(turnedOn(st.LibHere, libOff)) > 0 {
+		rejoin = append(rejoin, "library")
 	}
 	// a state written before Off was recorded (#3356): the last sync left
 	// a part out but wrote no mark of it, and all it left of the part here
@@ -1536,7 +1829,8 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		}
 	}
 	if unchanged {
-		if maps.Equal(L, st.Local) && !follow && !moved && len(rejoin) == 0 {
+		st.ended(ctx, d) // the server's file is the one last read whole
+		if maps.Equal(L, st.Local) && !follow && !moved && len(rejoin) == 0 && !healProxies(c, st) {
 			return nil // nothing changed on either side
 		}
 		// changed here: merged with the server's file as last seen, or,
@@ -1567,6 +1861,10 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		st.Sending = sendingOf(sealed, over)
 		saveState(*st)
 		v, err := d.put(ctx, sealed, etag)
+		if errors.Is(err, errChanged) {
+			// refused whole: nothing of this write is on the server
+			st.ended(ctx, d)
+		}
 		if err != nil {
 			return err
 		}
@@ -1584,7 +1882,9 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	// lost, and it is made again over the half file, as the first one.
 	firstOver := ""
 	if data != nil && pv == nil && !c.FollowServer && st.Sending != nil && st.Sending.Over == "" && st.Sending.cut(data) {
-		keepDamaged(data)
+		if len(data) > 0 {
+			keepDamaged(data)
+		}
 		data, firstOver = nil, ver.ETag
 	}
 	if data == nil && c.FollowServer {
@@ -1602,7 +1902,8 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		if err := push(c.only(local), firstOver, "", blind{}); err != nil {
 			return err
 		}
-		st.Own, st.Here, st.Settings = after, kept, c.ProviderSettingsHere
+		st.Own, st.Here, st.Settings, st.LibHere = after, kept, c.ProviderSettingsHere, libOff
+		st.Proxies = c.syncs("providers")
 		st.Local = hashesOwn(local, afterW)
 		st.SignIns = nil
 		if c.SignIns {
@@ -1619,7 +1920,8 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		}
 		return nil
 	}
-	if sum(data) == st.Sum && maps.Equal(L, st.Local) && !follow && !moved && len(rejoin) == 0 {
+	if sum(data) == st.Sum && maps.Equal(L, st.Local) && !follow && !moved && len(rejoin) == 0 && !healProxies(c, st) {
+		st.ended(ctx, d)
 		st.Server = ver
 		remember(data)
 		return nil // nothing changed on either side
@@ -1652,7 +1954,24 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		// survive the way they would on any sync.
 		// A computer following the server never writes it, a rebuild
 		// included: the computer it follows, or Upload, replaces the file.
-		if !errors.Is(err, backup.ErrCorrupt) || st.Local == nil || c.FollowServer || pv != nil {
+		// Or the damaged body is this computer's own write over that very
+		// version, cut off before it ended (#8129: magpie quit for an
+		// update mid-upload): the write was a merge over the cached copy,
+		// and the merge below makes it again, so nothing goes that the
+		// write, had it ended, would have kept. Its head ties it to that
+		// one write as the prefix check does, so another computer's cut is
+		// never taken for it: that one stays an error here. A cut before
+		// the head ends, empty included (a server that makes the file as
+		// the write begins and keeps none of a dropped one: Koofr), is
+		// taken for this write's too, while the record stands: any read of
+		// the server's file whole since ends it (state.ended), and another
+		// computer writes only over a file it read whole, so the case left
+		// is a write of this computer's that never reached the server with
+		// another's cut after it, before this computer read again. A server
+		// that writes through a temporary file (dav.go) leaves no cut under
+		// the real name at all.
+		mine := st.Sending.cut(data) && st.Sending.Over == st.Sum
+		if !(errors.Is(err, backup.ErrCorrupt) || mine && errors.Is(err, backup.ErrNotBackup)) || st.Local == nil || c.FollowServer || pv != nil {
 			return described(c, data, err)
 		}
 		good := cached(st.Sum) // the version this computer last read whole
@@ -1672,14 +1991,6 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		// sealed file holds a whole setup — hundreds of bytes at its very
 		// smallest — and a relay cuts a real write deep into the data, well
 		// past "data", so legit rebuilds still go.
-		// Or the damaged body is this computer's own write over that very
-		// version, cut off before it ended (#8129: magpie quit for an
-		// update mid-upload): the write was a merge over the cached copy,
-		// and the merge below makes it again, so nothing goes that the
-		// write, had it ended, would have kept. Its head ties it to that
-		// one write as the prefix check does, so another computer's cut is
-		// never taken for it: that one stays an error here.
-		mine := st.Sending.cut(data) && st.Sending.Over == st.Sum
 		if good == nil || !mine && (!bytes.HasPrefix(good, data) || len(data) <= bytes.Index(good, []byte(`"data"`))) {
 			return described(c, data, err)
 		}
@@ -1687,9 +1998,13 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		if err != nil {
 			return err
 		}
-		keepDamaged(data) // the unreadable body, kept aside before it is replaced
+		if len(data) > 0 {
+			keepDamaged(data) // the unreadable body, kept aside before it is replaced
+		}
 		data = good
 		rebuilt = true // push the merged result even if it matches the cached copy
+	} else {
+		st.ended(ctx, d) // the server's file reads whole
 	}
 	// R compares with the last sync as its hashes were; Rafter is the
 	// server's file as this sync leaves it read, both before the merge
@@ -1709,12 +2024,19 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	}
 	merged := remote
 	var bringIn, here, there []string
-	for _, p := range Parts {
+	for _, p := range c.parts() {
 		if L[p] == R[p] || !c.syncs(p) {
 			continue
 		}
 		if p == "library" && remote.Library == nil { // from a magpie before the library went: this computer's goes up
 			take(&merged, local, p)
+			keepServersOwn(&merged, remote, keep, p)
+			continue
+		}
+		if p == agentFilesPart && remote.AgentFiles == nil { // no computer sent them yet: this one's go up
+			if !c.FollowServer {
+				take(&merged, local, p)
+			}
 			continue
 		}
 		lc := !first && L[p] != st.Local[p]
@@ -1758,6 +2080,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			// them to a fresh one that wrote the file first). After the
 			// join, a part emptied on purpose spreads as before.
 			take(&merged, local, p)
+			keepServersOwn(&merged, remote, keep, p)
 			there = append(there, p)
 		case rc && !lc:
 			if first && p == "settings" {
@@ -1775,6 +2098,29 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			} else {
 				bringIn = append(bringIn, p)
 				here = append(here, p)
+			}
+		}
+	}
+	// the library's parts turned back on here (skills, MCP servers) join
+	// by name, whichever side's library is newer: what this computer kept
+	// while they were left out and what the others have both stay, this
+	// computer's on a name both have. What comes of it is brought here
+	// and goes up.
+	if back := turnedOn(st.LibHere, libOff); len(back) > 0 && c.syncs("library") && !c.FollowServer && remote.Library != nil {
+		lib := local.Library
+		if slices.Contains(bringIn, "library") {
+			lib = remote.Library
+		}
+		for _, part := range back {
+			if j := library.Joined(part, local.Library, remote.Library); j != nil {
+				lib = lib.Leaving(part).With(part, j)
+				merged.Library = merged.Library.Leaving(part).With(part, j)
+			}
+		}
+		if lib != nil {
+			remote.Library = lib
+			if !slices.Contains(bringIn, "library") {
+				bringIn, here = append(bringIn, "library"), append(here, "library")
 			}
 		}
 	}
@@ -1816,7 +2162,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			continue
 		}
 		if p == "library" {
-			probs, err := bringLibrary(remote)
+			probs, err := bringLibrary(remote, afterW)
 			st.LibraryProblems, broughtLib = probs, true
 			if err != nil {
 				return fmt.Errorf("bringing in the %s: %w", p, err)
@@ -1826,6 +2172,18 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		if err := bring(remote, p, afterW); err != nil {
 			return fmt.Errorf("bringing in the %s: %w", p, err)
 		}
+	}
+	// the saved proxies an older magpie's syncs left out (#8634), put in
+	// once when the providers aren't brought in now, which puts them in
+	healed := false
+	if healProxies(c, st) && remote.Proxies != nil && !slices.Contains(bringIn, "providers") {
+		if err := settings.RestoreProxies(*remote.Proxies, providersKeys(remote)); err != nil {
+			return fmt.Errorf("putting the saved proxies in: %w", err)
+		}
+		healed = true
+	}
+	if c.syncs("providers") {
+		st.Proxies = true
 	}
 	if follow && c.Agents && !slices.Contains(bringIn, "agents") {
 		// the fields given back to sync take the server's values, the
@@ -1842,7 +2200,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			return fmt.Errorf("bringing in the agents: %w", err)
 		}
 	}
-	st.Own, st.Here, st.Settings, R = after, kept, c.ProviderSettingsHere, Rafter
+	st.Own, st.Here, st.Settings, st.LibHere, R = after, kept, c.ProviderSettingsHere, libOff, Rafter
 	// the plugins the other computers removed, removed here as Settings
 	// removes one; one that can't be (its agent is on magpie) is tried
 	// again at the next sync, and isn't sent up meanwhile
@@ -1859,10 +2217,21 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	}
 	// the server's file is in; what is pushed next counts as changed here
 	// until the push is done
-	if len(bringIn) > 0 || follow || len(goneThere) > 0 {
+	if len(bringIn) > 0 || follow || len(goneThere) > 0 || healed {
 		if local, err = collect(c); err != nil {
 			return err
 		}
+		// the server's agents' settings are put in without taking a key
+		// out here, so what this computer has of its own besides goes up
+		// with them, for the others
+		if slices.Contains(bringIn, agentFilesPart) && !c.FollowServer {
+			take(&merged, local, agentFilesPart)
+		}
+	}
+	// a part of the library another computer left out of a file that
+	// never had it: this computer's goes up, when it syncs that part
+	if c.syncs("library") && !c.FollowServer {
+		fillLibrary(&merged, local, libOff)
 	}
 	// the sign-ins, when they go: merged one by one, the later renewed of
 	// each account staying, and what came from the server put in here
@@ -1905,8 +2274,8 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	}
 	now := hashesOwn(local, afterW)
 	M, pending := hashesOwn(merged, afterW), map[string]string{}
-	for _, p := range append(slices.Clone(Parts), "signins", "memory") {
-		if _, ok := now[p]; !ok && (p == "signins" || p == "memory") {
+	for _, p := range append(slices.Clone(Parts), "signins", "memory", agentFilesPart) {
+		if _, ok := now[p]; !ok && (p == "signins" || p == "memory" || p == agentFilesPart) {
 			continue
 		}
 		pending[p] = now[p]
