@@ -27,8 +27,13 @@ import (
 // outweigh; and for a model p serves as no chat entry, its row in p's
 // fetched list (a model that films, or draws and lists no text).
 func MakesOnly(p Provider, model string, outputs []string) string {
-	if k := p.ModelKind(model); k != "" {
+	switch k := p.ModelKind(model); k {
+	case KindImage, KindVideo:
 		return k
+	case KindSpeech, KindTranscription:
+		// said to serve an audio API: what it makes is the user's word,
+		// not its list's or name's, and a group's chats go to it as before
+		return ""
 	}
 	if !slices.Contains(outputs, "text") {
 		switch {
@@ -69,6 +74,9 @@ func MakesOnly(p Provider, model string, outputs []string) string {
 // content-generation tasks (the gateway's arkVideoModel) and a relay
 // lists under the same name.
 func filmsByName(id string) bool {
+	if i := strings.LastIndexByte(id, '/'); i >= 0 {
+		id = id[i+1:]
+	}
 	return catalog.FilmsID(id) || strings.Contains(strings.ToLower(id), "seedance")
 }
 

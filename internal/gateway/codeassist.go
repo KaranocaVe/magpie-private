@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -59,7 +60,7 @@ func accountAgent(p provider.Provider) string {
 // someone broke up with invisible characters, so no one chases a quota that
 // isn't spent.
 func antigravityTurnsAway(system string) bool {
-	for _, re := range agTurnedAwayRes {
+	for _, re := range agTurnedAwayRes() {
 		if re.MatchString(system) {
 			return true
 		}
@@ -210,14 +211,16 @@ func agLineRe(line string) *lazyre.RE {
 const agBillingLine = "x-anthropic-billing-header:"
 
 // agTurnedAwayRes are agTurnedAway's lines as agLineRe matches them, in
-// the same order.
-var agTurnedAwayRes = func() []*lazyre.RE {
+// the same order, made on the first Antigravity request: every magpie
+// process (each MCP server, each status line) built their ~80 KB of
+// patterns at start.
+var agTurnedAwayRes = sync.OnceValue(func() []*lazyre.RE {
 	res := make([]*lazyre.RE, len(agTurnedAway))
 	for i, line := range agTurnedAway {
 		res[i] = agLineRe(line)
 	}
 	return res
-}()
+})
 
 // agSays says whether system carries line, one of agTurnedAway's.
 func agSays(system, line string) bool {
@@ -226,7 +229,7 @@ func agSays(system, line string) bool {
 
 // agSaysRe is line's agTurnedAwayRes; line is one of agTurnedAway's.
 func agSaysRe(line string) *lazyre.RE {
-	return agTurnedAwayRes[slices.Index(agTurnedAway, line)]
+	return agTurnedAwayRes()[slices.Index(agTurnedAway, line)]
 }
 
 // antigravityTurnsCodexAway says whether system carries Codex's GPT-5
@@ -303,7 +306,7 @@ func agCloakLines(system string, only []bool) string {
 		as       func(string) string
 	}
 	var at []match
-	for i, re := range agTurnedAwayRes {
+	for i, re := range agTurnedAwayRes() {
 		if only != nil && !only[i] {
 			continue
 		}
@@ -603,7 +606,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				}
 			case ToolCall:
 				names[p.ID] = p.Name
-				call := map[string]any{"name": geminiFuncName(p.Name), "args": json.RawMessage(argsOf(p))}
+				call := map[string]any{"name": geminiCallName(p.Name), "args": json.RawMessage(argsOf(p))}
 				if id := toolID(p.ID); id != "" {
 					call["id"] = id
 				}
@@ -619,10 +622,9 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 				}
 				parts = append(parts, part)
 			case ToolResult:
-				name := geminiFuncName(names[p.CallID])
-				if name == "" {
-					name = "tool"
-				}
+				// the name of the call it answers, else the one the
+				// result carries itself (a Gemini client's), never none
+				name := geminiCallName(names[p.CallID], p.Name)
 				key := "output"
 				switch {
 				case ag:
@@ -752,6 +754,7 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 
 	if len(r.Tools) > 0 && r.ToolChoice != "none" {
 		var decls []map[string]any
+		w := newRefWork() // one bound for the request's schemas together
 		for _, t := range r.Tools {
 			d := map[string]any{"name": geminiFuncName(t.Name)}
 			if t.Description != "" {
@@ -764,7 +767,9 @@ func buildCodeAssistSent(r *Request, sent, agent string) []byte {
 			if ag {
 				d["parameters"] = plainSchema(schema)
 			} else {
-				d["parametersJsonSchema"] = schema
+				// with the $ref loops Vertex AI turns away broken
+				// (ref_loops.go, #9463)
+				d["parametersJsonSchema"] = refLoopsRaw(schema, w)
 			}
 			decls = append(decls, d)
 		}
@@ -967,7 +972,7 @@ func pairFunctionTurns(contents []map[string]any, ag, agClaude bool) []map[strin
 			if id != "" && answered[id] || id == "" && answeredName[name] {
 				continue
 			}
-			res := map[string]any{"name": name, "response": map[string]any{key: interruptedToolNote}}
+			res := map[string]any{"name": geminiCallName(name), "response": map[string]any{key: interruptedToolNote}}
 			if id != "" {
 				res["id"] = id
 			}
@@ -996,7 +1001,8 @@ func pairFunctionTurns(contents []map[string]any, ag, agClaude bool) []map[strin
 // Gemini 3's levels: medium goes as medium to Flash, and up to high to
 // Pro, which took low and high only (3 Pro). A later Gemini is sent the
 // medium it was asked, already fitted to its own levels (fitFor):
-// gemini-4-argon has low, medium and high (#2083). Minimal goes only to a
+// gemini-4-argon has low, medium and high (#2083); so is one named with no
+// generation whose levels have it (gemini-pro-latest). Minimal goes only to a
 // Flash variant at minimal: 3.7 and 3.8 Flash have none (AI Studio
 // answers 3.8's with a 400), and the id here doesn't say which Flash serves it (Gemini
 // CLI's 3.5 Flash goes out as 3.8 Flash where that is rolled out).
@@ -1029,7 +1035,8 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 				level = "minimal"
 			case offEffort(effort) && !catalog.DrawsID(m):
 				level = "low"
-			case effort == "medium" && (strings.Contains(m, "flash") || gen > 3):
+			case effort == "medium" && (strings.Contains(m, "flash") || gen > 3 ||
+				!geminiVersion.MatchString(m) && slices.Contains(catalog.EffortsOf(m), "medium")):
 				level = "medium"
 			case effort == "xhigh" && gen >= 4:
 				// xhigh is Gemini 4's own level (Google's generateContent
@@ -1073,19 +1080,37 @@ func thinkingConfig(r *Request, model string, claude bool, at string) map[string
 // names it: gemini-4-argon, models/gemini-3.8-flash, gemini-2.5-pro.
 var geminiVersion = lazyre.New(`(?:^|/)gemini-(\d+)`)
 
-// geminiGeneration is the generation of Gemini model names, 0 for an id
-// that names none (a non-Gemini model, or an alias such as
-// gemini-flash-latest, which may still be a 2.5). From Gemini 3 a model is
-// told a thinking level; Gemini 4 turns a budget away with "Thinking
-// budget is not supported for this model. Use thinking level instead."
-// (#2083), so a new generation isn't sent one either.
+// geminiUnnumbered is a Gemini id that names no generation: gemini-helium,
+// gemini-flash-latest, a vendor's prefix before it or not.
+var geminiUnnumbered = lazyre.New(`(?:^|/)gemini-[a-z]`)
+
+// geminiGeneration is the generation of Gemini model names. From Gemini 3 a
+// model is told a thinking level; Gemini 4 turns a budget away with
+// "Thinking budget is not supported for this model. Use thinking level
+// instead." (#2083), so a new generation isn't sent one either.
+//
+// Google names some models with no generation at all: Gemini 4 Helium is
+// gemini-helium, and it was asked a budget it turns away (#10702). For such
+// an id the thinking levels models.dev lists say it: it lists levels for a
+// model told a level and a budget's range for one told a budget (2.5), so
+// one with levels is a 3 at least, and one with xhigh, a level Gemini 4
+// brought, is a 4. An id with no levels known is 0, and keeps its budget
+// until it turns one away (geminiBudgetAsLevel).
 func geminiGeneration(model string) int {
-	m := geminiVersion.FindStringSubmatch(model)
-	if m == nil {
+	if m := geminiVersion.FindStringSubmatch(model); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	if !geminiUnnumbered.MatchString(model) {
 		return 0
 	}
-	n, _ := strconv.Atoi(m[1])
-	return n
+	switch levels := catalog.EffortsOf(model); {
+	case slices.Contains(levels, "xhigh"):
+		return 4
+	case len(levels) > 0:
+		return 3
+	}
+	return 0
 }
 
 // plainSchema is a JSON schema cut down to what Antigravity's function
@@ -1637,6 +1662,7 @@ type codeAssistDecoder struct {
 	started bool
 	tools   bool
 	stopped bool
+	partial *geminiPartialCall
 	// searched is a googleSearch's grounding told already: it is given
 	// again with each chunk after it
 	searched bool
@@ -1666,7 +1692,7 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		// at the status it names, Google's code: a 400 INVALID_ARGUMENT
 		// is the request's fault, never asked again nor the account's
 		// (sse_bare.go)
-		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: namedStatus([]byte(data))})
+		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: cmp.Or(namedStatus([]byte(data)), eventStatus(data))})
 		return nil
 	}
 	c := ch.geminiChunk
@@ -1675,7 +1701,11 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 	}
 	if c.UsageMetadata != nil {
 		u := c.UsageMetadata
-		fit := d.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}, u.Prompt)
+		tier := tierWord(u.ServiceTier)
+		if tier == "" && d.usage != nil {
+			tier = d.usage.Tier
+		}
+		fit := d.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts, Tier: tier}, u.Prompt)
 		d.usage = &fit
 	}
 	if !d.started {
@@ -1694,19 +1724,9 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 			switch {
 			case p.FunctionCall != nil:
 				d.flush(emit)
-				id := p.FunctionCall.ID
-				if id == "" {
-					id = "call_" + newID()
+				if err := d.functionCall(p, emit); err != nil {
+					return err
 				}
-				args := p.FunctionCall.Args
-				if len(args) == 0 || string(args) == "null" {
-					args = json.RawMessage("{}")
-				}
-				d.tools = true
-				// its signature rides in the id, and comes back off it
-				// (signedID, unsignCalls), as on chat (#687, #1445)
-				emit(Event{Kind: KToolStart, ID: signedID(id, p.Signature), Name: toolOfCall(p.FunctionCall.Name)})
-				emit(Event{Kind: KToolArgs, Text: string(args)})
 			case p.Thought:
 				d.flush(emit)
 				if p.Text != "" {
@@ -1766,8 +1786,11 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 					}
 				}
 			}
-			d.stopped = true
 			stop := stopFromGemini(cand.FinishReason)
+			if d.partial != nil && stop == "stop" {
+				return errEndedShort
+			}
+			d.stopped = true
 			if d.tools && stop == "stop" {
 				stop = "tool"
 			}
@@ -1824,6 +1847,25 @@ func geminiFuncName(n string) string {
 		return nameLead + n
 	}
 	return n
+}
+
+// unnamedTool is the name a functionCall or functionResponse goes with
+// when nothing names its function.
+const unnamedTool = "tool"
+
+// geminiCallName is the first of names that names something, as Google
+// takes a function's name (geminiFuncName), and unnamedTool when none
+// does: Google turns a functionCall or functionResponse with no name
+// away, and the whole request with it ("contents[2].parts[0].
+// function_response.name: Name cannot be empty", #9765). Every
+// functionCall and functionResponse magpie writes takes its name here.
+func geminiCallName(names ...string) string {
+	for _, n := range names {
+		if n != "" {
+			return geminiFuncName(n)
+		}
+	}
+	return unnamedTool
 }
 
 // toolOfCall is a call's tool name without Gemini's namespace.
@@ -2059,10 +2101,11 @@ type geminiChunk struct {
 		} `json:"groundingMetadata"`
 	} `json:"candidates"`
 	UsageMetadata *struct {
-		Prompt     int `json:"promptTokenCount"`
-		Candidates int `json:"candidatesTokenCount"`
-		Thoughts   int `json:"thoughtsTokenCount"`
-		Cached     int `json:"cachedContentTokenCount"`
+		Prompt      int    `json:"promptTokenCount"`
+		Candidates  int    `json:"candidatesTokenCount"`
+		Thoughts    int    `json:"thoughtsTokenCount"`
+		Cached      int    `json:"cachedContentTokenCount"`
+		ServiceTier string `json:"serviceTier"`
 	} `json:"usageMetadata"`
 	ModelVersion string `json:"modelVersion"`
 	ResponseID   string `json:"responseId"`

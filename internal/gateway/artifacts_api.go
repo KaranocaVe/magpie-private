@@ -34,7 +34,7 @@ const (
 )
 
 // artifactAPICalls are the page runtime's POSTs, under <page>/_api/.
-var artifactAPICalls = []string{"db", "publish", "meta", "upload", "assets", "sample", "comments"}
+var artifactAPICalls = []string{"db", "publish", "meta", "search", "upload", "assets", "sample", "comments", "reads", "session", "endpoints", "server"}
 
 // artifactAPICall: r is a page's call into its runtime's API, which
 // corsGuard lets through from Origin: null, as artifactPageRead lets its
@@ -74,8 +74,8 @@ func artifactAPIOpen(w http.ResponseWriter, r *http.Request, token string, caps 
 	h.Set("Access-Control-Allow-Origin", "*")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
-	if !local(r) || !loopbackHost(r.Host) {
-		artifactAPIError(w, http.StatusForbidden, "revoked", "an artifact's data is reached from a browser on this computer, at "+URL())
+	if !artifactViewerOK(r) {
+		artifactAPIError(w, http.StatusForbidden, "revoked", "an artifact's data is reached from "+artifactViewerWhere())
 		return nil, 0, false
 	}
 	id, n, ok := ArtifactRef(r.PathValue("ref"))

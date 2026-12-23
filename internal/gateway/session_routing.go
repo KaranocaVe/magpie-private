@@ -92,11 +92,11 @@ func sessionLogicalModel(asked string, p provider.Provider, model string, group 
 	return provider.CanonicalRef(asked)
 }
 
-func (o *SessionOverrideTrace) affinityKey(scope string, in http.Header, body []byte) string {
-	if o != nil && o.Session != "" && o.Session != affinityID(in, body) {
+func (o *SessionOverrideTrace) affinityKey(scope string, in http.Header, id string) string {
+	if o != nil && o.Session != "" && o.Session != id {
 		return scope + "|" + o.Session
 	}
-	return stickKey(scope, in, body)
+	return stickKeyOf(scope, in, id)
 }
 
 func (o *SessionOverrideTrace) strict() bool {
@@ -281,7 +281,7 @@ func (s *Server) mediaCandidates(cands []candidate, pl planned, from provider.Pr
 				switch {
 				case !s.blindTo(c.p.ID, c.model, in):
 					sees, seesAt = append(sees, c), append(seesAt, pl.order[i])
-				case in == nil:
+				case in == nil && !s.sightRefused(c.p.ID, c.model):
 					unknown, unknownAt = append(unknown, c), append(unknownAt, pl.order[i])
 				}
 			}
@@ -316,7 +316,7 @@ func (s *Server) mediaCandidates(cands []candidate, pl planned, from provider.Pr
 	return cands, pl, ""
 }
 
-func (s *Server) overrideEligibility(o *SessionOverrideTrace, cands []candidate, pl planned, isGroup bool, from provider.Protocol, body []byte, described bool, pin string, pinOffOK bool) string {
+func (s *Server) overrideEligibility(o *SessionOverrideTrace, cands []candidate, pl planned, isGroup bool, from provider.Protocol, body []byte, described bool, pin string, pinOffOK bool, pinScope *pinScope) string {
 	if isGroup {
 		cands, pl, _ = s.mediaCandidates(cands, pl, from, body, described)
 		if !o.has(cands) {
@@ -324,7 +324,7 @@ func (s *Server) overrideEligibility(o *SessionOverrideTrace, cands []candidate,
 		}
 	}
 	if pin != "" {
-		cands, pl, _, _ = pinTo(pin, cands, pl, from, pinOffOK)
+		cands, pl, _, _ = pinTo(pin, cands, pl, from, pinOffOK, pinScope)
 		if !o.has(cands) {
 			return "account pin excludes the provider"
 		}

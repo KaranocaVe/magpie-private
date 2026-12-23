@@ -197,8 +197,13 @@ func List(agent, session string) ([]Override, error) {
 
 func All() ([]Override, error) { return List("", "") }
 
+// Lookup reads the index using a stable logical model ID. Callers with a
+// public alias can resolve it before looking up the stored key.
 func Lookup(agent, session, model string) (Override, bool) {
-	model = CanonicalModel(model)
+	model = strings.TrimSpace(model)
+	if strings.HasPrefix(model, provider.AutoPrefix) {
+		model = CanonicalModel(model)
+	}
 	mu.RLock()
 	if loaded {
 		if i, ok := index[key(Override{Agent: agent, Session: session, Model: model})]; ok {

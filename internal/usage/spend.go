@@ -3,7 +3,6 @@ package usage
 import (
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -13,22 +12,19 @@ import (
 func init() {
 	provider.KeySpent = KeySpent
 	provider.KeySpentShared = KeySpentShared
+	provider.KeySpends = KeySpends
 }
 
 // spendMemo keeps what each API key has spent from a start on, read from
 // usage.jsonl once and counted up by Append after: routing asks it on
 // every request for a key with a spend cap (provider.SpendCap).
 var spendMemo struct {
-	sync.Mutex
-	path string
+	spendBook
 	// sums by key and start, each read again once it is spendFresh old:
 	// prices change, and the log can be cleared or rewritten
 	sums map[spendSlot]spendSum
-	// reading counts the reads of a key under way, dirty a call Append
-	// wrote for one meanwhile: such a read may have missed it or have it
-	// already, so it is not kept
-	reading map[string]int
-	dirty   map[string]bool
+	// calls by key, from one start each (KeySpends)
+	calls map[string]spendCalls
 }
 
 type spendSlot struct {
@@ -57,54 +53,37 @@ func spendCounts(r Record) bool {
 // under whichever provider sent them. A call with no known price counts
 // nothing.
 func KeySpent(keyID string, start time.Time) float64 {
-	path := Path()
 	slot := spendSlot{keyID, start.UTC()}
-	for try := 0; ; try++ {
-		spendMemo.Lock()
-		if spendMemo.path != path {
-			spendMemo.path, spendMemo.sums = path, nil
+	cost := lateCoster()
+	sum := tally(start, func(usd *float64, r Record) {
+		if r.ProviderKeyID == keyID && spendCounts(r) && !r.Time.Before(start) {
+			c, _ := cost(r)
+			*usd += c
 		}
-		if v, ok := spendMemo.sums[slot]; ok && time.Since(v.at) < spendFresh && !v.at.After(time.Now()) {
-			spendMemo.Unlock()
-			return v.usd
-		}
-		if spendMemo.reading == nil {
-			spendMemo.reading, spendMemo.dirty = map[string]int{}, map[string]bool{}
-		}
-		spendMemo.reading[keyID]++
-		if spendMemo.reading[keyID] == 1 {
-			delete(spendMemo.dirty, keyID)
-		}
-		spendMemo.Unlock()
-		read := time.Now()
-		v := readSpent(keyID, start)
-		spendMemo.Lock()
-		dirty := spendMemo.dirty[keyID]
-		if spendMemo.reading[keyID]--; spendMemo.reading[keyID] == 0 {
-			delete(spendMemo.reading, keyID)
-		}
-		// a read Append wrote a call of the key into meanwhile may count it
-		// or not: read again, and past three such reads go by what was read
-		if !dirty || try >= 2 {
-			if !dirty && spendMemo.path == path {
-				if spendMemo.sums == nil {
-					spendMemo.sums = map[spendSlot]spendSum{}
-				}
-				// a key's cap counts from one start: one it counted from
-				// before (yesterday, a cap since changed) is let go
-				for s := range spendMemo.sums {
-					if s.key == keyID {
-						delete(spendMemo.sums, s)
-					}
-				}
-				spendMemo.sums[slot] = spendSum{v, read}
+	}, asIs)
+	usd, _ := spendAsk[float64]{
+		id: keyID, want: slot, forget: forgetSpend,
+		hit: func() (float64, bool) {
+			v, ok := spendMemo.sums[slot]
+			return v.usd, ok && isFresh(v.at)
+		},
+		read: func() (float64, bool) { return sum(), true },
+		keep: func(v float64, at time.Time) {
+			if spendMemo.sums == nil {
+				spendMemo.sums = map[spendSlot]spendSum{}
 			}
-			spendMemo.Unlock()
-			return v
-		}
-		spendMemo.Unlock()
-	}
+			dropStale(spendMemo.sums, keyID, func(v spendSum) time.Time { return v.at })
+			spendMemo.sums[slot] = spendSum{v, at}
+		},
+	}.get(&spendMemo.spendBook)
+	return usd
 }
+
+// forgetSpend drops what spendMemo keeps.
+func forgetSpend() { spendMemo.sums, spendMemo.calls = nil, nil }
+
+// isFresh reports whether a sum read at at is kept still.
+func isFresh(at time.Time) bool { return time.Since(at) < spendFresh && !at.After(time.Now()) }
 
 // KeySpentShared is what the other computers' calls synced here (usage-others)
 // cost on the key keyID from start on, in USD at the Usage page's prices. It
@@ -122,50 +101,50 @@ func KeySpentShared(keyID string, start time.Time) (float64, bool) {
 	for _, s := range srcs {
 		fmt.Fprintf(&seen, "%s|%d|%d\n", s.path, s.size, s.mod.UnixNano())
 	}
-	slot := spendSlot{keyID, start.UTC()}
-	sharedSpendMemo.Lock()
-	if v, ok := sharedSpendMemo.sums[slot]; ok && v.seen == seen.String() && time.Since(v.at) < spendFresh && !v.at.After(time.Now()) {
-		sharedSpendMemo.Unlock()
-		return v.usd, true
+	slot, days := spendSlot{keyID, start.UTC()}, seen.String()
+	type want struct {
+		spendSlot
+		seen string
 	}
-	sharedSpendMemo.Unlock()
-	read := time.Now()
-	cost := NewCoster()
-	var spent float64
-	for _, s := range srcs {
-		d, ok := readSharedDay(s.path)
-		if !ok {
-			return 0, false
-		}
-		for _, c := range d.Calls {
-			if c.Time.Before(start) || c.ProviderKeyID != keyID || c.IsRejected() || c.IsReported() {
-				continue
+	return spendAsk[float64]{
+		id: keyID, want: want{slot, days}, forget: func() { sharedSpendMemo.sums = nil },
+		hit: func() (float64, bool) {
+			v, ok := sharedSpendMemo.sums[slot]
+			return v.usd, ok && v.seen == days && isFresh(v.at)
+		},
+		read: func() (float64, bool) {
+			cost := NewCoster()
+			var spent float64
+			for _, s := range srcs {
+				d, ok := readSharedDay(s.path)
+				if !ok {
+					return 0, false
+				}
+				for _, c := range d.Calls {
+					if c.Time.Before(start) || c.ProviderKeyID != keyID || c.IsRejected() || c.IsReported() {
+						continue
+					}
+					v, _ := cost(c.Record)
+					spent += v
+				}
 			}
-			v, _ := cost(c.Record)
-			spent += v
-		}
-	}
-	sharedSpendMemo.Lock()
-	if sharedSpendMemo.sums == nil {
-		sharedSpendMemo.sums = map[spendSlot]sharedSpendSum{}
-	}
-	// one start a key counts from is kept: an earlier one (typed again,
-	// refilled) is let go
-	for s := range sharedSpendMemo.sums {
-		if s.key == keyID {
-			delete(sharedSpendMemo.sums, s)
-		}
-	}
-	sharedSpendMemo.sums[slot] = sharedSpendSum{usd: spent, at: read, seen: seen.String()}
-	sharedSpendMemo.Unlock()
-	return spent, true
+			return spent, true
+		},
+		keep: func(v float64, at time.Time) {
+			if sharedSpendMemo.sums == nil {
+				sharedSpendMemo.sums = map[spendSlot]sharedSpendSum{}
+			}
+			dropStale(sharedSpendMemo.sums, keyID, func(v sharedSpendSum) time.Time { return v.at })
+			sharedSpendMemo.sums[slot] = sharedSpendSum{usd: v, at: at, seen: days}
+		},
+	}.get(&sharedSpendMemo.spendBook)
 }
 
 // sharedSpendMemo keeps KeySpentShared's sums with the synced days they
 // were read from (path, size, time written): a day synced since, or
 // dropped, reads them again. A day that couldn't be read is never kept.
 var sharedSpendMemo struct {
-	sync.Mutex
+	spendBook
 	sums map[spendSlot]sharedSpendSum
 }
 
@@ -178,38 +157,56 @@ type sharedSpendSum struct {
 // readSharedDay is readShared; a var for a test to count the reads
 var readSharedDay = readShared
 
-func readSpent(keyID string, start time.Time) float64 {
-	cost := NewCoster()
-	var spent float64
-	Visit(start, func(r Record) {
-		if r.ProviderKeyID == keyID && spendCounts(r) && !r.Time.Before(start) {
-			c, _ := cost(r)
-			spent += c
+// lateCoster is NewCoster made at the first call priced: an answer kept
+// needs none, nor a read that finds no call to price.
+func lateCoster() func(Record) (float64, bool) {
+	var cost func(Record) (float64, bool)
+	return func(r Record) (float64, bool) {
+		if cost == nil {
+			cost = NewCoster()
 		}
-	})
-	return spent
+		return cost(r)
+	}
+}
+
+// spentWriting tells what keeps sums of r's key and provider that Append is
+// about to write r: one read from the log from now until spentNew may have
+// it already, and counting it there again would have it twice.
+func spentWriting(r Record) {
+	if providerSpendCounts(r) {
+		providerSpendMemo.writing(r.Provider)
+	}
+	if spendCounts(r) {
+		spendMemo.writing(r.ProviderKeyID)
+	}
 }
 
 // spentNew counts a call Append wrote in the sums of its key kept.
 func spentNew(r Record) {
+	// the last of Append's steps, once its line is written: a reader
+	// waiting for the next row is woken (Appended)
+	defer appended()
+	// and in its provider's, for its budgets
+	providerSpentNew(r)
 	if !spendCounts(r) {
 		return
 	}
 	spendMemo.Lock()
 	defer spendMemo.Unlock()
-	if spendMemo.reading[r.ProviderKeyID] > 0 {
-		spendMemo.dirty[r.ProviderKeyID] = true
-	}
-	var cost func(Record) (float64, bool)
+	spendMemo.wrote(r.ProviderKeyID)
+	cost := lateCoster()
 	for s, v := range spendMemo.sums {
 		if s.key != r.ProviderKeyID || r.Time.Before(s.start) {
 			continue
 		}
-		if cost == nil {
-			cost = NewCoster()
-		}
 		c, _ := cost(r)
 		v.usd += c
 		spendMemo.sums[s] = v
+	}
+	if k, ok := spendMemo.calls[r.ProviderKeyID]; ok && !r.Time.Before(k.start) {
+		if c, _ := cost(r); c != 0 {
+			k.calls = append(k.calls, provider.Spend{At: r.Time, USD: c})
+			spendMemo.calls[r.ProviderKeyID] = k
+		}
 	}
 }

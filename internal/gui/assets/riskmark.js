@@ -8,16 +8,22 @@
 // Add sheet draw, by Settings (renderReplies), and by the sheets that say a
 // note in full (signsheets.js, acctimport.js, agymove.js).
 
-// the notes, by subscription; the CLI says Claude's, WorkBuddy's and
-// Antigravity's too (provider.ClaudeRisk, WorkBuddyRisk, AntigravityRisk)
+// the notes, by subscription; the CLI says Claude's, WorkBuddy's, ZCode's
+// and Antigravity's too (provider.ClaudeRisk, WorkBuddyRisk, ZCodeRisk,
+// AntigravityRisk)
 // NancyTom on X, 11-04
 const WORKBUDDY_RISK = "Tencent may suspend a WorkBuddy account it sees used outside WorkBuddy. Accounts of the international build, WorkBuddy AI, have been banned after use through other agents (DeepSeek Harness among them), and changing an agent's prompt doesn't prevent it. Use an account you can afford to lose.";
+// a Start Plan used through magpie was suspended with Zhipu's own 405,
+// code 3012 (12-19: three accounts on one machine, a couple of messages;
+// cxzlw on Discord asked for the warning)
+const ZCODE_RISK = "Zhipu may suspend a ZCode Start Plan it sees used outside the ZCode app: accounts have been suspended (405, code 3012) after use through magpie. Use an account you can afford to lose.";
 const QODER_RISK = "Qoder has no public API for this; magpie signs requests as its desktop client would, which Qoder may treat as third-party use and act on. Use an account you can afford to lose.";
 const NOTES = {
   // Anthropic has banned accounts it saw used from other tools
   claude: "Anthropic may suspend or ban a Claude account it sees used outside its own apps. magpie sends requests through Claude Code, but Anthropic may still act on them; you use it at your own risk. Use an account you can afford to lose.",
   workbuddy: WORKBUDDY_RISK,
   "workbuddy-ai": WORKBUDDY_RISK,
+  zcode: ZCODE_RISK,
   "commandcode-plan": "A Go plan account is used through Command Code's private interface, which Command Code may treat as a breach of its terms and ban the account for. Pro, Max and the other plans use its Provider API. Use a Go account you can afford to lose.",
   qoder: QODER_RISK,
   "qoder-cn": QODER_RISK,
@@ -30,11 +36,66 @@ const NOTES = {
 // from Claude Code); the CLI says provider.AntigravityRisk
 window.AGY_RISK = "Google may suspend an Antigravity account it sees used from another agent. Use one you can afford to lose.";
 
-// riskNoteOf: what is said before agent's first account is signed in
-window.riskNoteOf = (agent) => t(NOTES[agent] || AGY_RISK);
+// PLUGIN_RISK: said for a plugin's provider whose package.json declares
+// magpie.providers.<id>.risk true, with no note of its own (#9171: the
+// plugin's author is the one who finds out, TeleAgent and Floatboat); the
+// CLI says provider.PluginRiskNote
+const PLUGIN_RISK = "This plugin's author warns that its vendor may suspend or ban an account it sees used outside the vendor's own apps. Use an account you can afford to lose.";
 
-// the mark: a word, its why on hover
-const riskTag = (why) => Object.assign(el("span", "badge risk", t("Account risk")), { title: why });
+// ownRisk: a subscription magpie itself warns about, whose words stand
+// whatever its plugin declares: a plugin adds a warning, never changes or
+// takes away magpie's
+const ownRisk = (agent) => Object.hasOwn(NOTES, agent) || /^agy-(cli|tui)$/.test(agent) || !!SUBS.find((x) => x.agent === agent)?.risk;
+
+// riskNoteOf: what is said before agent's first account is signed in;
+// a plugin's own note is its words as plain text, never translated
+window.riskNoteOf = (agent) => {
+  if (!ownRisk(agent)) {
+    const pl = subOf(agent)?.plugin;
+    if (pl?.risk) return pl.riskNote || t(PLUGIN_RISK);
+  }
+  return t(NOTES[agent] || AGY_RISK);
+};
+
+// the mark: a caution, not a state. "Account risk" beside "Smart" read as
+// "my account is flagged" (ggbr on Discord: 是表示我现在账号已经被封控了吗),
+// so it says what may happen, and a click or tap says why in the app's own
+// popover (holdMenu: Escape, a click outside or a scroll closes it), not a
+// native title a tap never shows. Its click is its own: the row or tile it
+// sits in doesn't open, a Settings row's switch doesn't turn.
+const riskTag = (why) => {
+  const b = el("span", "badge risk", t("Ban risk"));
+  b.tabIndex = 0;
+  b.setAttribute("role", "button");
+  b.setAttribute("aria-haspopup", "dialog");
+  b.setAttribute("aria-expanded", "false");
+  const show = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const again = protoMenu?.anchor === b;
+    closeProtoMenu();
+    if (again) return;
+    const box = el("div", "pop risk-note");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", b.textContent);
+    const lead = t("Reminder:");
+    const p = el("p");
+    p.append(el("strong", "risk-lead", lead), lead.endsWith("：") ? "" : " ", why);
+    box.append(p);
+    box.onclick = (ev) => ev.stopPropagation();
+    document.body.append(box);
+    placeMenu(box, b);
+    // it grows out of the mark
+    const r = b.getBoundingClientRect(), x = box.getBoundingClientRect().left;
+    box.style.setProperty("--ox", Math.max(12, r.left + r.width / 2 - x) + "px");
+    b.classList.add("open");
+    b.setAttribute("aria-expanded", "true");
+    holdMenu(box, b, () => {}, (ev) => { if (scrollCloses(box, ev)) closeProtoMenu(); });
+  };
+  b.onclick = show;
+  b.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") show(e); };
+  return b;
+};
 
 // riskMark: into gets the mark when agent's subscription is one magpie
 // warns about; none for a provider whose accounts magpie only signs its
@@ -49,7 +110,7 @@ window.riskRow = (r) => r.querySelector(".name").append(riskTag(r.querySelector(
 
 // a Providers list drawn before this loaded (its row pickers came first,
 // so renderProviders didn't wait on advMod) is marked now
-for (const r of document.querySelectorAll("#providers .row.provider[data-id], #offProviders .row.provider[data-id]")) {
+for (const r of document.querySelectorAll(PV_ROWS + "[data-id]")) {
   const p = providers?.providers?.find((x) => x.id === r.dataset.id);
   if (p && !r.querySelector(".badge.risk")) riskMark(r.querySelector(".name"), !p.keptTo && p.account?.agent);
 }

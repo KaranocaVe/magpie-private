@@ -23,7 +23,7 @@ import (
 
 // maskingFor is the masker for a request whose caller is ctx's, and the
 // ctx to mask on. A key's own setting (access.Key.Redact, y0ngb1n on X)
-// holds where Settings › Privacy says otherwise: off sends the key's
+// holds where Settings › Privacy & Security says otherwise: off sends the key's
 // requests as they are, on masks them with the settings' own rules, or the
 // default ones (masking.WithForced) where the settings mask nothing. A
 // request with no key follows the settings. Every place that masks what
@@ -67,6 +67,23 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 	if m == nil {
 		return w, body, func() {}, maskHits{}, err
 	}
+	masked, h, err := maskJSONHits(ctx, m, body)
+	if err != nil {
+		return w, body, func() {}, maskHits{}, err
+	}
+	// put back even when this request masked nothing: a conversation
+	// the vendor holds part of (Codex's compaction, sealed in
+	// encrypted_content, a session kept on the vendor's side) has
+	// placeholders a turn of only new, unmasked words doesn't carry, and
+	// the model writes them back in its answer
+	rw, done := m.Writer(w)
+	done = toldBack(rw, done, &h)
+	return rw, masked, done, h, nil
+}
+
+// maskJSONHits is body, a JSON one, masked by m, maskingFor's for ctx, and
+// what it swapped: body itself when that is nothing.
+func maskJSONHits(ctx context.Context, m gwmw.Masker, body []byte) ([]byte, maskHits, error) {
 	type out struct {
 		b []byte
 		h maskHits
@@ -91,19 +108,12 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 		err = blocked(o.h)
 	}
 	if err != nil {
-		return w, body, func() {}, maskHits{}, err
+		return nil, maskHits{}, err
 	}
 	if o.h.n == 0 { // only values sent as written: told, nothing masked
 		o.b = body
 	}
-	// put back even when this request masked nothing: a conversation
-	// the vendor holds part of (Codex's compaction, sealed in
-	// encrypted_content, a session kept on the vendor's side) has
-	// placeholders a turn of only new, unmasked words doesn't carry, and
-	// the model writes them back in its answer
-	rw, done := m.Writer(w)
-	done = toldBack(rw, done, &o.h)
-	return rw, o.b, done, o.h, nil
+	return o.b, o.h, nil
 }
 
 // toldBack is done, which then tells the request's record what rw put
@@ -193,11 +203,12 @@ func maskTextHits(ctx context.Context, s string) (gwmw.Masker, string, maskHits,
 }
 
 // hitsOf are a Teller's hits, counting the places masked: a value the
-// user set to warn about goes as written, so it is told, not counted.
+// user set to warn about goes as written, so it is told, not counted, and
+// so does an image whose text couldn't be read (gwmw.Unread).
 func hitsOf(hits []gwmw.Hit) maskHits {
 	h := maskHits{hits: hits}
 	for _, x := range hits {
-		if x.Action != "warn" {
+		if x.Action != "warn" && x.Action != gwmw.Unread {
 			h.n++
 		}
 	}
@@ -205,7 +216,7 @@ func hitsOf(hits []gwmw.Hit) maskHits {
 }
 
 // maskBlocked is a request held back: it has a value of a kind the user
-// set to block (Settings › Privacy). It names the kind and the value's
+// set to block (Settings › Privacy & Security). It names the kind and the value's
 // hint, never the value.
 type maskBlocked struct{ hit gwmw.Hit }
 
@@ -214,7 +225,7 @@ func (e maskBlocked) Error() string {
 	if e.hit.Head != "" {
 		one = e.hit.Head + "…, " + one
 	}
-	return fmt.Sprintf("magpie held this request back: Settings › Privacy blocks %s, and it has one (%s). Nothing was sent.", e.hit.Kind, one)
+	return fmt.Sprintf("magpie held this request back: Settings › Privacy & Security blocks %s, and it has one (%s). Nothing was sent.", e.hit.Kind, one)
 }
 
 // blocked is the error for hits with a value to hold the request back
@@ -289,7 +300,7 @@ func maskedAsOf(ctx context.Context) string {
 // unmasked is its own.
 //
 // A magpie that sends a request masked by its own model as written
-// (Settings › Privacy's route, maskRouteFor) needs its own pass to know
+// (Settings › Privacy & Security's route, maskRouteFor) needs its own pass to know
 // there was something to mask, so it masks again.
 func maskedBefore(r *http.Request) (string, bool) {
 	c := callerOf(r)
@@ -469,16 +480,27 @@ func unredactedRoute(p provider.Provider, model string, isGroup bool, ms []provi
 // it.
 func afterMembers(p provider.Provider, model string) []provider.Member {
 	ms := provider.FallbackModels(p)
-	if model == "" {
-		return ms
-	}
-	for _, gid := range provider.GroupsAfter(p.ID + "/" + model) {
-		if !slices.Contains(provider.Fallbacks(p), gid) {
-			_, gms, _ := provider.FallbackGroup(gid)
-			ms = append(ms, gms...)
-		}
-	}
+	eachGroupAfter(p, model, func(gms []provider.Member) { ms = append(ms, gms...) })
 	return ms
+}
+
+// eachGroupAfter calls each with the members of every group afterMembers
+// adds after p's fallbacks: each group found once, and p's fallbacks read
+// once for all of them.
+func eachGroupAfter(p provider.Provider, model string, each func([]provider.Member)) {
+	if model == "" {
+		return
+	}
+	var fallbacks []string
+	read := false
+	provider.EachGroupAfter(p.ID+"/"+model, func(gid string, gms []provider.Member) {
+		if !read {
+			fallbacks, read = provider.Fallbacks(p), true
+		}
+		if !slices.Contains(fallbacks, gid) {
+			each(gms)
+		}
+	})
 }
 
 // unmaskedMembers says every model in ms, the ones a picture, a video, a
@@ -497,16 +519,42 @@ func unmaskedMembers(ms []provider.Member) bool {
 // so a prefix a vendor cached isn't rewritten by what was found in it
 // since; another route masks it afresh.
 func maskedFor(ctx context.Context, p provider.Provider, model string, isGroup bool, ms []provider.Member) context.Context {
+	return masking.WithRoute(ctx, maskedRoute(p, model, isGroup, ms))
+}
+
+// maskedRoute is the route maskedFor names: the ids of the providers the
+// request may go to, sorted, each once.
+func maskedRoute(p provider.Provider, model string, isGroup bool, ms []provider.Member) string {
 	var ids []string
-	if !isGroup {
-		ids = append(ids, p.ID)
-		ms = afterMembers(p, model)
+	add := func(ms []provider.Member) {
+		for _, m := range ms {
+			ids = append(ids, m.Provider.ID)
+		}
 	}
-	for _, m := range ms {
-		ids = append(ids, m.Provider.ID)
+	if !isGroup {
+		// the providers afterMembers' members are on, without joining
+		// those members into one list first: a Member is large, and the
+		// list was copied as it grew, ~75 KB of every request
+		ids = append(ids, p.ID)
+		add(provider.FallbackModels(p))
+		if model != "" {
+			// eachGroupAfter's groups, their providers kept across
+			// requests rather than each member found again
+			var fallbacks []string
+			for i, g := range provider.GroupsAfterProviders(p.ID + "/" + model) {
+				if i == 0 {
+					fallbacks = provider.Fallbacks(p)
+				}
+				if !slices.Contains(fallbacks, g.ID) {
+					ids = append(ids, g.Providers...)
+				}
+			}
+		}
+	} else {
+		add(ms)
 	}
 	slices.Sort(ids)
-	return masking.WithRoute(ctx, strings.Join(slices.Compact(ids), "\x00"))
+	return strings.Join(slices.Compact(ids), "\x00")
 }
 
 // agentTurnKey marks a request an agent sent (serveAgent, count_tokens,

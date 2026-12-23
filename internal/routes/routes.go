@@ -61,8 +61,9 @@ type Seat struct {
 	// Pace is its week left per hour until that renews; an account not
 	// known has a whole week (provider.FreshPace), a key none
 	Pace float64
-	// Weight is its key's weight, at least 1
-	Weight int
+	// Weight is its key's or its account's weight, 0.1 or more: 1 when
+	// none is set, and one decimal place counts (Weighted)
+	Weight float64
 	// Resting: it rests after a failure now
 	Resting bool
 	// Spent: it rests because it is out of quota or credit, not for a
@@ -81,7 +82,8 @@ type Seat struct {
 	// Credits: an account that goes on past its allowance on its credits:
 	// a Codex account let spend them, or a plugin's whose plugin says so
 	// (a Kiro trial's). All but used up, it goes before those used up with
-	// nothing to go on with.
+	// nothing to go on with, and at 100% after those still under it
+	// (spentFirst).
 	Credits bool
 	// Trial: its credits cost nothing to spend, a plugin's own trial
 	// credits (a Kiro month used up with a trial left), not bought ones a

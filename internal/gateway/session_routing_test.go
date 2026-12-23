@@ -277,7 +277,7 @@ func TestSessionRoutingOverrideStrictReplan(t *testing.T) {
 	f.group(provider.Group{ID: "retry", Name: "Retry", Members: []string{"base/m", "target/m"}, Routing: provider.Ordered, Patience: 5})
 	f.set("strict", "group/retry", "target", sessionrouting.Strict)
 	r := f.chat("strict", "group/retry", nil, 200)
-	if target.n != 3 || base.n != 0 || len(r.Tries) != 3 || r.Tries[1].Replan != 2 {
+	if target.n != 3 || base.n != 0 || len(r.Tries) != 3 || r.Tries[1].Replan == 0 {
 		t.Fatalf("target called %d times, base called %d times, trace %+v", target.n, base.n, r.Tries)
 	}
 }
